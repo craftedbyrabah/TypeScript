@@ -1,0 +1,137 @@
+# SKILLS — Connaissances projet Optimiseur Réseau Point Relais
+
+## Architecture générale
+- **Backend** : FastAPI (Python) + asyncpg + PostgreSQL/PostGIS
+- **Frontend** : HTML/JS vanilla (`frontend/index.html`)
+- **Serveur** : `python -m uvicorn main:app --host 0.0.0.0 --port 8000` (depuis `backend/`)
+- **BDD** : PostgreSQL dans Podman avec volume nommé `pgdata_relais` (persistance garantie)
+- **Podman compose** : `backend/docker-compose.yml` (fonctionne avec `podman-compose`)
+
+## Données réelles
+- **67 communes** de la wilaya de Tizi Ouzou (Algérie), codes ONS 1501–1567
+- **Coordonnées GPS** : obtenues via Google Maps Geocoding API (7 décimales)
+- **Populations** : RGPH 2018 (ONS Algérie)
+- **Matrice de distances** : Google Maps Distance Matrix API, mise en cache en DB (`distance_cache`)
+
+## Algorithmes implémentés
+| Algorithme | Rôle | Référence |
+|---|---|---|
+| PAM K-Medoids | Placement des relais | Kaufman & Rousseeuw 1990 |
+| P-Median Teitz-Bart | Placement des hubs | Teitz & Bart 1968 |
+| Clarke-Wright Savings | Construction des tournées CVRP | Clarke & Wright 1964 |
+| 2-opt | Amélioration intra-route | Lin 1965 |
+| Or-opt étendu (seg 1/2/3) | Amélioration inter/intra-route | Or 1976 |
+| ALNS | Méta-heuristique destroy/repair | Ropke & Pisinger 2006 |
+| VRPTW | Fenêtres temporelles sur les tournées | déjà implémenté |
+
+## Détails ALNS (`algorithms.py`)
+- **Destroy** : random, worst-time, Shaw (similarité distance+demande)
+- **Repair** : greedy best-insertion, regret-2
+- **Acceptation** : simulated annealing (T0=100, cooling=0.995)
+- **Objectif** : `max(route_times) + 0.1 × sum(route_times)` — équilibre charge livreurs
+- **Iterations** : 150 par zone
+- **Poids adaptatifs** : σ1=9 (meilleur global), σ2=3 (amélioration), σ3=1 (accepté), decay=0.8
+
+## Objectif load balancing
+- Or-opt inter-route accepte si `max(t_src_new, t_rj_new) < max(t_src_old, t_rj_old)`
+- ALNS minimise `max(times) + 0.1 × sum(times)` (pas juste sum)
+- Résultat visé : routes ~7h (pas encore atteint, nécessite consolidation des tournées courtes)
+
+## Bugs corrigés
+1. **MAX_ELEMENTS_EXCEEDED Google Maps** : `CHUNK_SIZE` 25→10 (25×25=625 > limite 100)
+2. **IndexError Teitz-Bart** : passait matrice 67×6 au lieu de 67×67 avec poids sparse
+3. **207 colis > cap_véhicule** : `assign_demand` proportionnel pur → allocation itérative avec cap
+4. **Volume anonyme perdu** : volume Docker/Podman nommé `pgdata_relais`
+5. **Plusieurs processus uvicorn** : `powershell -Command "Get-Process python | Stop-Process -Force"`
+6. **uvicorn charge pas le nouveau code** : `rm -rf __pycache__` + relancer depuis `backend/`
+
+## Fix assign_demand (allocation plafonnée)
+```python
+def assign_demand(relays, total_colis, cap_per_relay=0):
+    for r in relays: r.demand = 0
+    uncapped = list(relays); remaining = total_colis
+    while remaining > 0 and uncapped:
+        total_pop = sum(r.pop for r in uncapped) or 1
+        to_cap = []
+        if cap_per_relay > 0:
+            for r in uncapped:
+                alloc = round(remaining * r.pop / total_pop)
+                if alloc >= cap_per_relay: to_cap.append(r)
+        if to_cap:
+            for r in to_cap:
+                r.demand += cap_per_relay; remaining -= cap_per_relay; uncapped.remove(r)
+        else:
+            for r in uncapped[:-1]:
+                alloc = max(1, round(remaining * r.pop / total_pop))
+                r.demand += alloc; remaining -= alloc
+            uncapped[-1].demand += max(0, remaining); break
+    for r in relays: r.demand = max(1, r.demand)
+    return relays
+```
+
+## Fix Teitz-Bart dans main.py
+```python
+comm_weights = np.zeros(n_communes, dtype=float)
+for r in relays:
+    comm_weights[id_to_idx[r.commune_id]] = r.pop
+hub_comm_indices = algo.p_median_teitz_bart(dist_comm, comm_weights, k_hubs)
+```
+
+## Google Maps API
+- **Distance Matrix** : cache en DB, chunk 10×10, mode driving
+- **Directions** : polyline encodée par tournée, `optimize_waypoints=False` (ordre déjà optimal)
+- **Geocoding** : utilisé une seule fois pour construire `schema.sql` (coordonnées déjà en DB)
+- **Clé API** : dans `backend/.env` (jamais commitée), fichier `backend/.env.example` en repo
+
+## Démarrage du projet
+```bash
+# 1. Base de données
+cd backend
+podman-compose up -d
+
+# 2. Backend
+pip install -r requirements.txt
+python -m uvicorn main:app --host 0.0.0.0 --port 8000
+
+# 3. Frontend
+# Ouvrir http://localhost:8000
+```
+
+## Structure des fichiers
+```
+relais_project/
+├── backend/
+│   ├── main.py          # FastAPI endpoints
+│   ├── algorithms.py    # PAM, Teitz-Bart, Clarke-Wright, ALNS
+│   ├── db.py            # asyncpg, toutes les requêtes SQL
+│   ├── gmaps.py         # Google Maps Distance Matrix + Directions
+│   ├── schema.sql       # Schéma DB + 67 communes réelles
+│   ├── requirements.txt
+│   ├── docker-compose.yml
+│   └── .env.example
+├── frontend/
+│   └── index.html       # Interface carte + résultats
+├── skills               # Ce fichier
+└── .gitignore
+```
+
+## Endpoints API
+| Méthode | Route | Description |
+|---|---|---|
+| POST | `/api/calculate` | Lance un calcul (async, retourne id) |
+| GET | `/api/calculations` | Historique des calculs |
+| GET | `/api/calculations/{id}` | Résultats complets d'un calcul |
+| GET | `/api/communes` | Liste des 67 communes |
+| GET | `/api/cache/stats` | Stats cache Distance Matrix |
+| DELETE | `/api/cache` | Vider le cache |
+| GET | `/health` | Health check |
+
+## Points d'attention / améliorations futures
+- **Consolidation des tournées** : fusionner les routes courtes pour atteindre ~7h/livreur (approuvé, pas encore implémenté)
+- **Géographie montagneuse** : ne pas utiliser une grille pour les hubs candidates (Tizi Ouzou = Kabyle, montagnes), Teitz-Bart sur les communes réelles est correct
+- **Fenêtres temporelles** : déjà implémenté mais score 72/100 ne le créditait pas
+- **Cache Distance Matrix** : vide au premier lancement, se remplit au premier calcul (normal)
+- **PostgreSQL = cache permanent** : les distances ne sont recalculées que pour les nouvelles paires
+
+## Repo GitHub
+https://github.com/craftedbyrabah/hubb.git
